@@ -25,9 +25,10 @@
 #include "ContentType.h"
 #include "GStreamerCodecUtilities.h"
 #include "GStreamerCommon.h"
-#include "PlatformScreen.h"
+#include "HdrMetadataType.h"
+#include "PlatformMediaCapabilities.h"
 #include "RuntimeApplicationChecks.h"
-#include "ScreenProperties.h"
+#include "TransferFunction.h"
 #include <fnmatch.h>
 #include <gst/pbutils/codec-utils.h>
 #include <wtf/NeverDestroyed.h>
@@ -44,17 +45,78 @@
 #include "VideoEncoderPrivateGStreamer.h"
 #endif
 
-#if PLATFORM(WPE)
-#include "PlatformScreen.h"
-#include "ScreenProperties.h"
-#endif // PLATFORM(WPE)
-
 namespace WebCore {
 
 GST_DEBUG_CATEGORY_STATIC(webkit_media_gst_registry_scanner_debug);
 #define GST_CAT_DEFAULT webkit_media_gst_registry_scanner_debug
 
 static bool parseAC4LevelAndProfile(const String& codec);
+
+static bool supportsMediaCapability(const ContentType& contentType)
+{
+#if PLATFORM(WPE)
+    for (const auto& codec : contentType.codecs()) {
+        if (codec.startsWithIgnoringASCIICase("dvhe"_s) || codec.startsWithIgnoringASCIICase("dvh1"_s)) {
+            auto formats = platformSupportedHDRFormats();
+            ASSERT(formats);
+            return formats->contains(HDRFormat::DolbyVision);
+        }
+    }
+#else
+    UNUSED_PARAM(contentType);
+#endif
+    return true;
+}
+
+static bool supportsMediaCapability(const MediaConfiguration& configuration)
+{
+#if PLATFORM(WPE)
+    const auto& video = configuration.video;
+    if (!video)
+        return true;
+
+    if (video->hdrMetadataType || video->transferFunction) {
+        auto formats = platformSupportedHDRFormats();
+        ASSERT(formats);
+
+        if (video->hdrMetadataType) {
+            switch (*video->hdrMetadataType) {
+            case HdrMetadataType::SmpteSt2086:
+                if (!formats->contains(HDRFormat::Hdr10))
+                    return false;
+                break;
+            case HdrMetadataType::SmpteSt209410:
+                if (!formats->contains(HDRFormat::DolbyVision))
+                    return false;
+                break;
+            case HdrMetadataType::SmpteSt209440:
+                if (!formats->contains(HDRFormat::Hdr10Plus))
+                    return false;
+                break;
+            }
+        }
+        if (video->transferFunction) {
+            switch (*video->transferFunction) {
+            case TransferFunction::SRGB:
+                break;
+            case TransferFunction::PQ:
+                if (!formats->containsAny({ HDRFormat::Hdr10, HDRFormat::Hdr10Plus, HDRFormat::DolbyVision }))
+                    return false;
+                break;
+            case TransferFunction::HLG:
+                if (!formats->contains(HDRFormat::Hlg))
+                    return false;
+                break;
+            }
+        }
+    }
+
+    return supportsMediaCapability(ContentType(video->contentType));
+#else
+    UNUSED_PARAM(configuration);
+#endif
+    return true;
+}
 
 struct VideoDecodingLimits {
     unsigned mediaMaxWidth = 0;
@@ -830,22 +892,11 @@ GStreamerRegistryScanner::CodecLookupResult GStreamerRegistryScanner::isCodecSup
     String subType = slashIndex != notFound ? codec.substring(slashIndex + 1) : codec;
     auto codecName = caseSensitive == CaseSensitiveCodecName::Yes ? subType : subType.convertToASCIILowercase();
 
-#if PLATFORM(WPE)
-    bool supportsDVHCodec = false;
-    auto* scrData = screenData(primaryScreenDisplayID());
-    if (scrData && scrData->screenSupportsHighDynamicRange)
-        supportsDVHCodec = true;
-#endif // PLATFORM(WPE)
-
     CodecLookupResult result;
     if (codecName.startsWith("avc1"_s))
         result = isAVC1CodecSupported(configuration, codecName, shouldCheckForHardwareUse);
     else if (codecName.startsWith("hev1"_s) || codecName.startsWith("hvc1"_s))
         result = isHEVCCodecSupported(configuration, codecName, shouldCheckForHardwareUse);
-#if PLATFORM(WPE)
-    else if ((codecName.startsWith("dvhe"_s) || codecName.startsWith("dvh1"_s)) && !supportsDVHCodec)
-        result = { false, nullptr };
-#endif // PLATFORM(WPE)
     else if (codecName.startsWith("ac-4"_s) && !parseAC4LevelAndProfile(codecName))
         result = { false, nullptr };
     else {
@@ -980,6 +1031,12 @@ MediaPlayerEnums::SupportsType GStreamerRegistryScanner::isContentTypeSupported(
         if (eotf != "bt709"_s && eotf != "smpte2084"_s && eotf != "arib-std-b67"_s)
             return SupportsType::IsNotSupported;
     }
+
+    if (configuration == Configuration::Decoding && !supportsMediaCapability(contentType)) {
+        GST_INFO("Content type \"%s\" blocked by platform capabilities", contentType.raw().utf8().data());
+        return SupportsType::IsNotSupported;
+    }
+
     return SupportsType::IsSupported;
 }
 
@@ -1106,15 +1163,24 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
     Vector<String> allCodecs;
     Vector<String> videoCodecs;
 
+#ifndef GST_DISABLE_GST_DEBUG
     if (mediaConfiguration.video) {
         auto& videoConfiguration = mediaConfiguration.video.value();
-#ifndef GST_DISABLE_GST_DEBUG
         GST_DEBUG("Checking %s support for video configuration: \"%s\" size: %ux%u bitrate: %" G_GUINT64_FORMAT " framerate: %f", configLogString.characters(),
             videoConfiguration.contentType.utf8().data(),
             videoConfiguration.width, videoConfiguration.height,
             videoConfiguration.bitrate, videoConfiguration.framerate);
+    }
+    if (mediaConfiguration.audio) {
+        auto& audioConfiguration = mediaConfiguration.audio.value();
+        GST_DEBUG("Checking %s support for audio configuration: \"%s\" %s channels, bitrate: %" G_GUINT64_FORMAT " samplerate: %u", configLogString.characters(),
+            audioConfiguration.contentType.utf8().data(), audioConfiguration.channels.utf8().data(),
+            audioConfiguration.bitrate.value_or(0), audioConfiguration.samplerate.value_or(0));
+    }
 #endif
 
+    if (mediaConfiguration.video) {
+        auto& videoConfiguration = mediaConfiguration.video.value();
         if (configuration == Configuration::Decoding) {
             if (auto* videoDecodingLimits = resolveVideoDecodingLimits()) {
                 if (videoConfiguration.width > videoDecodingLimits->mediaMaxWidth
@@ -1129,22 +1195,6 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
             }
         }
 
-#if PLATFORM(WPE)
-        auto* scrData = screenData(primaryScreenDisplayID());
-        if (!scrData || !scrData->screenSupportsHighDynamicRange) {
-            // Check HDR metadata field
-            if (videoConfiguration.hdrMetadataType.has_value())
-                return { false, false, nullptr };
-            // Transfer function (EOTF)
-            if (videoConfiguration.transferFunction.has_value()) {
-                auto tf = videoConfiguration.transferFunction.value();
-                // compare to your enum values for PQ/HLG; adjust names if different
-                if (tf == TransferFunction::PQ || tf == TransferFunction::HLG)
-                    return { false, false, nullptr };
-            }
-        }
-#endif
-
         auto contentType = ContentType(videoConfiguration.contentType);
         if (!isContainerTypeSupported(configuration, contentType.containerType()))
             return { false, false, nullptr };
@@ -1156,11 +1206,6 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
 
     if (mediaConfiguration.audio) {
         auto& audioConfiguration = mediaConfiguration.audio.value();
-#ifndef GST_DISABLE_GST_DEBUG
-        GST_DEBUG("Checking %s support for audio configuration: \"%s\" %s channels, bitrate: %" G_GUINT64_FORMAT " samplerate: %u", configLogString.characters(),
-            audioConfiguration.contentType.utf8().data(), audioConfiguration.channels.utf8().data(),
-            audioConfiguration.bitrate.value_or(0), audioConfiguration.samplerate.value_or(0));
-#endif
         auto contentType = ContentType(audioConfiguration.contentType);
         if (!isContainerTypeSupported(configuration, contentType.containerType()))
             return { false, false, nullptr };
@@ -1173,6 +1218,11 @@ GStreamerRegistryScanner::RegistryLookupResult GStreamerRegistryScanner::isConfi
         if (!areAllCodecsSupported(configuration, allCodecs, false))
             return { false, false, nullptr };
         isUsingHardware = !videoCodecs.isEmpty() && areAllCodecsSupported(configuration, videoCodecs, true);
+    }
+
+    if (configuration == Configuration::Decoding && !supportsMediaCapability(mediaConfiguration)) {
+        GST_INFO("Media configuration blocked by platform capabilities");
+        return { false, false, nullptr };
     }
 
     return { true, isUsingHardware, nullptr };

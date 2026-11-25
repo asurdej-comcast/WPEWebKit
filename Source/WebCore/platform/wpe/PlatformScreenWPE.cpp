@@ -33,6 +33,7 @@
 #include "HostWindow.h"
 #include "LocalFrameView.h"
 #include "NotImplemented.h"
+#include "PlatformMediaCapabilities.h"
 #include "ScreenProperties.h"
 #include "Widget.h"
 
@@ -168,6 +169,9 @@ bool screenSupportsHighDynamicRange(Widget* widget)
 {
     if(!widget || !widget->root())
         return false;
+
+    if (auto formats = platformSupportedHDRFormats())
+        return !formats->isEmpty();
 
     return widget->root()->frame().settings().screenSupportsHDR();
 }

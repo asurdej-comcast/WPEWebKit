@@ -13,6 +13,10 @@ include(platform/ImageDecoders.cmake)
 include(platform/Soup.cmake)
 include(platform/TextureMapper.cmake)
 
+if (USE_FIREBOLT)
+    include(platform/Firebolt.cmake)
+endif ()
+
 if (USE_EXTERNAL_HOLEPUNCH)
     include(platform/HolePunch.cmake)
 endif ()
